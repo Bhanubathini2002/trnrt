@@ -662,9 +662,17 @@ def add_host_sampling_args(ap: argparse.ArgumentParser) -> None:
 
 
 def _env_synth_al() -> float | None:
-    """TRNRT_SPEC_SYNTH_AL: the benchmark mode's mean acceptance length, when --spec-synth-al is not given."""
+    """TRNRT_SPEC_SYNTH_AL: the benchmark mode's mean acceptance length, when --spec-synth-al is not given. ValueError
+    for a value that is not a number."""
     v = os.environ.get("TRNRT_SPEC_SYNTH_AL")
-    return float(v) if v else None
+    if not v:
+        return None
+    try:
+        return float(v)
+    except ValueError:
+        raise ValueError(
+            f"TRNRT_SPEC_SYNTH_AL={v!r}: want the benchmark mode's mean acceptance length, a number"
+        ) from None
 
 
 def parse_engine_args(argv: list[str]) -> argparse.Namespace:
@@ -808,7 +816,11 @@ def cmd_engine(argv: list[str]) -> int:
     ap.add_argument("--core-base", type=int, default=0, help="the engine's first logical NeuronCore")
     ap.add_argument("--host", default="0.0.0.0")  # noqa: S104  an API server: reachable by design
     ap.add_argument("--port", type=int, default=8001)
-    ap.add_argument("--served-model-name", default="glm")
+    ap.add_argument(
+        "--served-model-name",
+        default=None,
+        help='the model name the API reports and accepts; default: the served family\'s ("glm" for GLM-5.3-Flash)',
+    )
     add_generation_config_arg(ap)
     add_compile_arg(ap)
     a = ap.parse_args(argv)
@@ -847,15 +859,28 @@ def cmd_engine(argv: list[str]) -> int:
     # The router keeps its connections to the engines alive and drops idle ones after 30 s: uvicorn closing them first
     # (its default keep-alive is 5 s) raced a request onto a closing connection.
     # name: the engine's own directory in the production log (TRNRT_PROD_DIR), by its port, stable across restarts
+    from .serve.parsers import serving_names
+
     app = build_app(
         eng,
-        a.served_model_name,
+        a.served_model_name
+        if a.served_model_name is not None
+        else serving_names(getattr(getattr(eng, "mcfg", None), "architecture", None))[2],
         preset=parse_engine_args(argv).preset,
         name=f"engine-{a.port}",
         generation_config=a.generation_config,
     )
     serve(app, host=a.host, port=a.port, log_level="warning", timeout_keep_alive=600)
     return 0
+
+
+# How long `serve` waits for its engines to exit after their SIGTERM before it kills them. An engine's own close takes
+# up to its step thread's stop (serve/api.py LOOP_STOP_WAIT_S, 120 s), then the bounded tensor-parallel stop
+# (engine/engine.py TP_STOP_WAIT_S, 120 s), then its workers' exit (WORKER_EXIT_WAIT_S, 30 s) and their terminate and
+# kill (WORKER_STOP_WAIT_S, 10 s each), each one deadline for all the workers (engine._stop_workers): killed before that
+# ends, its workers were never stopped and held their NeuronCores (they now die with it, tp._dies_with_rank0, but
+# without the stop's log of the ranks that never answered). The engines stop at once, so one deadline covers them all.
+ENGINE_STOP_S = 300.0
 
 
 def _dies_with_parent() -> None:
@@ -928,7 +953,11 @@ def cmd_serve(argv: list[str]) -> int:
     ap.add_argument("--engines", type=int, default=2, help="engines of --tp ranks each, on consecutive cores")
     ap.add_argument("--host", default="0.0.0.0")  # noqa: S104  an API server: reachable by design
     ap.add_argument("--port", type=int, default=8000, help="the router's port; engine i listens on port + 1 + i")
-    ap.add_argument("--served-model-name", default="glm")
+    ap.add_argument(
+        "--served-model-name",
+        default=None,
+        help='the model name the API reports and accepts; default: the served family\'s ("glm" for GLM-5.3-Flash)',
+    )
     add_generation_config_arg(ap)  # goes on to the engines, which apply it
     ap.add_argument(
         "--timeout-keep-alive",
@@ -948,9 +977,16 @@ def cmd_serve(argv: list[str]) -> int:
     add_compile_arg(ap)
     a = ap.parse_args(argv)
     try:
+        synth_al = a.spec_synth_al if a.spec_synth_al is not None else _env_synth_al()
         scheduling(argv)  # refused here, before any engine starts, rather than by every engine
     except ValueError as e:
         ap.error(str(e))
+    # The benchmark mode says so before the engines start and again when the router serves (serve/benchmark_mode.py),
+    # once the arguments are accepted: a refused start announces nothing
+    if synth_al is not None:
+        from .serve.benchmark_mode import banner
+
+        print(banner(synth_al), flush=True)
     # The engines start one at a time, each healthy (its weights loaded, every graph warmed) before the next starts. The
     # host-wide start lock stays on too (engine/start_lock.py: each graph's first call holds it): two engines whose
     # ranks load collective graphs at the same moment collide in the runtime's collectives bootstrap.
@@ -992,14 +1028,17 @@ def cmd_serve(argv: list[str]) -> int:
 
         from .serve.router import Router, build_router_app
 
+        if synth_al is not None:
+            print(banner(synth_al), flush=True)
         uvicorn.run(build_router_app(Router(urls)), host=a.host, port=a.port, timeout_keep_alive=a.timeout_keep_alive)
     finally:
         for p in procs:
             if p.poll() is None:
                 p.send_signal(signal.SIGTERM)
+        deadline = time.monotonic() + ENGINE_STOP_S
         for p in procs:
             try:
-                p.wait(120)  # an engine's close stops its 31 workers
+                p.wait(max(0.0, deadline - time.monotonic()))  # an engine's close stops its 31 workers
             except subprocess.TimeoutExpired:
                 p.kill()
     return 0

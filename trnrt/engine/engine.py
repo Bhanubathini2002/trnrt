@@ -49,6 +49,18 @@ def _close_open() -> None:
 # until an outer timeout killed it, 3,600 s twice in a row on trn2. Past the bound, close() logs the ranks that never
 # acknowledged and terminates the workers. A healthy stop is unchanged: the same call, joined well inside the bound.
 TP_STOP_WAIT_S = 120.0
+# How long the workers get, together, to exit once rank 0 released them (close()), and then again after their SIGTERM and
+# after their SIGKILL (_stop_workers). Each is one deadline for all the workers: joined one by one, each with its own
+# timeout, the 31 workers of a tp-32 engine that hang could take 31 times as long, far past serve's ENGINE_STOP_S.
+WORKER_EXIT_WAIT_S = 30.0
+WORKER_STOP_WAIT_S = 10.0
+
+
+def _join_by(workers, seconds: float) -> None:
+    """Join `workers` by one deadline, `seconds` from now: each join gets what is left of it."""
+    deadline = time.monotonic() + seconds
+    for w in workers:
+        w.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
 def _bounded_stop(send, timeout: float | None = None) -> bool:
@@ -320,8 +332,11 @@ class LLMEngine:
 
             port = tp.free_port(cfg.tp_core_base if cfg.device == "neuron" else None)
             ctx = mp.get_context("spawn")
+            # each worker sets its event past its own start; rank 0 joins the process group only once all have, so a
+            # worker that fails before it joins (tp.wait_joining) fails the start now instead of hours later
+            ready = [ctx.Event() for _ in range(1, cfg.tp)]
             self._workers = [
-                ctx.Process(target=tp.worker_main, args=(r, cfg, path, num_pages, port), daemon=True)
+                ctx.Process(target=tp.worker_main, args=(r, cfg, path, num_pages, port, ready[r - 1]), daemon=True)
                 for r in range(1, cfg.tp)
             ]
             self._tp_saved = tp.process_state()
@@ -330,6 +345,7 @@ class LLMEngine:
                     w.start()
                 if cfg.device == "neuron":
                     tp.neuron_env(0, port, cfg.tp_core_base, world=cfg.tp)
+                tp.wait_joining(self._workers, ready)
                 tp.init_rank(0, cfg.tp, port)
             except BaseException:
                 self._stop_tp()
@@ -389,22 +405,40 @@ class LLMEngine:
             eos_token_ids=self.mcfg.eos_token_ids,
             admission_decode_tokens=cfg.admission_decode_tokens,
             max_running=cfg.max_running,
+            recurrent=self.runner.state is not None,
             **sch.scheduler_fields(),
         )
         # The scheduler (engine/scheduler.py) runs the served prefix-cache rules for a recurrent model: a hit resumes from
         # the deepest state checkpoint at or below it, checkpoints are written inside prefill chunks and at every page
-        # boundary in decode, and a checkpoint a newer one dominates is freed when its path is released.
+        # boundary in decode, and a checkpoint a newer one dominates is freed when its path is released. A model with no
+        # recurrent state (every layer attends over its KV cache: models/families.py) resumes its longest cached page-aligned
+        # prefix and has no state pool.
+        # GLM-5.3-Flash is served with its linear-attention layers: a truncation of it that keeps none (num_layers) is
+        # refused as before. Only a family of models/families.py may have no recurrent state.
         if self.runner.state is None:
-            raise ValueError("TrnRT serves models with linear-attention layers: this model has no recurrent state")
+            from ..models import families
+
+            if families.module(self.mcfg.architecture) is None:
+                raise ValueError("TrnRT serves models with linear-attention layers: this model has no recurrent state")
+        # The host cache tier restores a prefix from a state checkpoint, so it serves recurrent models only: every preset
+        # sets host_cache_gb, and a model without recurrent state runs without the tier rather than refusing to start.
+        host_tier_on = cfg.host_cache_gb > 0 and self.runner.state is not None
+        if cfg.host_cache_gb > 0 and not host_tier_on:
+            logger.warning(
+                "host cache tier off (host_cache_gb %s): it restores prefixes from recurrent-state checkpoints, and this "
+                "model has no recurrent state; the device prefix cache still serves it",
+                cfg.host_cache_gb,
+            )
         self.scheduler = Scheduler(scfg, self.pool, self.radix, draft_fn=self._propose if cfg.spec_method else None)
-        self.scheduler.states = self.runner.state  # checkpoint rows of the state pool back the radix nodes
         self.scheduler.on_preempt = self.runner.release_slot
-        self.radix.free_ckpt = self.runner.state.free_ckpt
+        if self.runner.state is not None:
+            self.scheduler.states = self.runner.state  # checkpoint rows of the state pool back the radix nodes
+            self.radix.free_ckpt = self.runner.state.free_ckpt
         # Host memory under the radix cache (engine/host_cache.py), per rank: host_cache_ckpt_frac of it for state
         # checkpoints, the rest for KV pages. Evicted pages and checkpoints go there (a checkpoint on a running request's
         # path too, when no row is free), and a later hit copies them back.
         self.host_tier: HostTier | None = None
-        if cfg.host_cache_gb > 0:
+        if host_tier_on:
             from .host_cache import HostTier
 
             page_bytes = self.runner.kv_page_bytes()
@@ -525,7 +559,7 @@ class LLMEngine:
         _OPEN.discard(self)
         if runner is not None and getattr(runner, "watchdog", None) is not None:
             runner.watchdog.close()
-        wait = 30.0
+        wait = WORKER_EXIT_WAIT_S
         if self._workers and runner is not None and runner.tp_send is not None:
             if self.dead_ranks():  # a broadcast to a dead peer raises or never returns: stop the rest instead
                 wait = 0.0
@@ -537,7 +571,7 @@ class LLMEngine:
         if arena_close is not None:
             arena_close()  # the save-once arenas: rank 0's own and the board, after the workers have gone
 
-    def _stop_tp(self, wait: float = 30.0) -> None:
+    def _stop_tp(self, wait: float = WORKER_EXIT_WAIT_S) -> None:
         """Workers that did not exit within `wait` seconds (and every worker of an engine whose
         construction failed, which no rank 0 will ever release) are terminated: a daemon worker
         otherwise lives as long as the process, blocked in a rendezvous or a broadcast."""
@@ -554,20 +588,21 @@ class LLMEngine:
             self._tp_saved = None
 
     def _stop_workers(self, wait: float) -> None:
-        """Each worker gets `wait` seconds to exit once rank 0 released it (none otherwise), then the rest are
-        terminated together and killed if that does not end them."""
+        """The workers get `wait` seconds together to exit once rank 0 released them (none otherwise); the rest are
+        terminated together and get WORKER_STOP_WAIT_S together, and those still alive are killed and get that again.
+        Each phase is one deadline for every worker, so the stop takes at most wait + 2 * WORKER_STOP_WAIT_S whatever
+        the number of workers."""
         released = getattr(self, "runner", None) is not None and self.runner.tp_send is None
         started = [w for w in self._workers if w.pid is not None]
-        for w in started:
-            w.join(timeout=wait if released else 0)
+        _join_by(started, wait if released else 0.0)
         late = [w for w in started if w.is_alive()]
-        for w in late:  # all at once: 31 hung workers of a failed engine take 10 s, not 310
+        for w in late:  # all at once, and joined by one deadline: 31 hung workers of a failed engine take 10 s, not 310
             w.terminate()
-        for w in late:
-            w.join(timeout=10)
-            if w.is_alive():  # still holding its NeuronCores
-                w.kill()
-                w.join(timeout=10)
+        _join_by(late, WORKER_STOP_WAIT_S)
+        stuck = [w for w in late if w.is_alive()]  # still holding their NeuronCores
+        for w in stuck:
+            w.kill()
+        _join_by(stuck, WORKER_STOP_WAIT_S)
         self._workers = []
 
     def warmup(self, reverse: bool = False) -> dict:

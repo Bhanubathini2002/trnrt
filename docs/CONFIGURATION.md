@@ -48,7 +48,7 @@ still wins over the build.
 | `--prefill-page-buckets`, `--prefill-page-min-rows` | 1024,4096; 2048 | | | prefill calls of at least this many rows take every prefill page bucket, smaller ones the largest |
 | `--kv-cache-gb`, `--kv-cache-dtype` | 4.0, fp8 | | 5.25 | KV pool per rank |
 | `--state-checkpoints` | 24 | 8 | | linear-attention state rows kept for the prefix cache |
-| `--kda-shell-max-rows` | 12 | 24 | | KDA layers' decode attention as one fused kernel up to this many rows |
+| `--kda-shell-max-rows` | 12, no effect | 24 | 12, no effect | KDA layers' decode attention as one fused kernel up to this many rows; no effect in the balanced and throughput builds, which have no KDA shell: raising or lowering it there changes no graph |
 | `--dsa-layer-max-rows`, `--ffn-half-below` | 24, 25 | | | DSA layers' decode attention and FFN as one fused kernel up to this many rows; decode FFN blocks as one fused kernel below this many |
 | `--dsa-index-rows` | 8 | | | the DSA indexer's decode scores in kernel calls of at most this many rows (0: one call) |
 | `--dense-half-skip-rows` | 2,18,24 | | | the decode row counts at which a dense MLP layer runs as the XLA graph instead of the dense half's kernel |
@@ -102,17 +102,19 @@ Behind the router, a session stays on one engine, so its requests are ordered by
 The model's own multi-token-prediction (MTP) layer drafts 2 tokens a step and the target model verifies them in the next
 step, with the accepted count, the newest token, the positions and the drafts kept on the device, so a step is scheduled
 before the previous one is read back. [AGENTX.md](AGENTX.md) has the commands. The latency build speculates at every
-step: its running cap (8) is its speculation limit, so it has no plain decode graph at all. Its speculation arguments:
+step: its running cap (8) is its speculation limit, so it has no plain decode graph at all. Its speculation arguments
+follow; `--plain-bucket-min`, `--dyn-mtp-kv` and `--spec-hysteresis` have no effect in the latency build, which has no
+plain decode steps for them to act on:
 
 | Argument | latency | |
 |---|---|---|
 | `--spec-method`, `--spec-k` | mtp, 2 | speculative decoding with the model's MTP layer, drafts per step |
-| `--spec-max-batch`, `--spec-hysteresis` | 8, 1 | speculate while at most this many requests decode; once plain, speculate again at this many fewer |
-| `--spec-bucket-max`, `--plain-bucket-min` | 8, 0 | the verify family's graphs only at decode buckets up to this, the plain decode graphs only from this |
+| `--spec-max-batch`, `--spec-hysteresis` | 8, 1 (no effect) | speculate while at most this many requests decode; once plain, speculate again at this many fewer |
+| `--spec-bucket-max`, `--plain-bucket-min` | 8, 0 (no effect) | the verify family's graphs only at decode buckets up to this, the plain decode graphs only from this |
 | `--no-plain-decode` | set | no plain decode graph: allowed only when `--spec-max-batch` covers the largest decode bucket and the running cap |
 | `--spec-page-buckets` | 1024,2048,4096 | the page buckets of every graph the MTP layer or a verify runs in |
 | `--mtp-chunk-q`, `--mtp-fill-rows` | 64, 1024 | the MTP pass over a prefill chunk takes the prefill form from 64 rows, in calls of at most 1024 |
-| `--mtp-kv-only`, `--dyn-mtp-kv` | on, on | KV-only windows for the MTP pass over a chunk, and the MTP layer's KV written by plain decode steps |
+| `--mtp-kv-only`, `--dyn-mtp-kv` | on, on (no effect) | KV-only windows for the MTP pass over a chunk, and the MTP layer's KV written by plain decode steps |
 | `--state-spec-seats` | unset | of the state seats, how many hold the 3 rows a verify writes (unset: all) |
 | `--spec-synth-al` | unset | the benchmark mode of [AGENTX.md](AGENTX.md#benchmark-mode) |
 
@@ -199,5 +201,8 @@ Set them on the server's container (`docker run -e NAME=value ...`); its engines
 | `TRNRT_PROD_DIR` | unset | a directory: each engine writes every finished request's record (token counts, times, the finish reason; never a prompt or an output) and a 10-s gauges record there, under `engine-<port>/<UTC date>/`, rotated daily and at 1 GiB and gzipped; `/v1/stats`'s `today` window reads them back after a restart. Unset, nothing is written |
 | `TRNRT_PROMPT_CACHE_MB` | unset | MiB of host memory per engine for the prompt token cache: a chat turn's prompt ids built from the session's previous turn and an encode of the new tail, instead of an encode of the whole prompt (195-239 ms for 97K-114K-token prompts, GLM-5.3-Flash's tokenizer on one host CPU core of a trn2.48xlarge). It returns exactly the ids of a full encode, or turns itself off: it checks itself at start, and audits its first 8 hits and every 64th after against a full render and encode |
 | `TRNRT_PROMPT_CACHE_AUDIT` | 64 | with the prompt token cache, audit every this many hits after the first 8 (0: only the checks at start) |
+| `TRNRT_QWEN_GDN_KERNEL` | unset | `1`: an experimental Qwen3.8-27B engine runs its Gated DeltaNet prefill through the NKI delta-rule kernel on a NeuronCore (`trnrt/models/gdn.py`); the CPU path never takes it. It changes the compiled graphs: set it for `compile capture` and `serve` alike. Not yet run on a device ([MODELS.md](MODELS.md)) |
+| `TRNRT_GLM_MOE_EP` | unset | `1`: an experimental GLM-5.3 engine holds whole FP8 experts per rank and runs its routed experts through the expert-parallel MoE kernel (`trnrt/kernels/moe_ep.py`; its emulation on the CPU). Needs FP8 weights with 128 x 128 block scales. It changes the compiled graphs: set it for `compile capture` and `serve` alike. Not yet run on a device; `tools/check_moe_ep.py` checks the kernel on a NeuronCore ([MODELS.md](MODELS.md)) |
+| `TRNRT_DSV41_QUANTIZE` | `1` | an experimental DeepSeek-V4.1-Flash engine computes with the released model's activation roundings (FP8 before each quantized linear and on the window keys and values, FP4 on the compressed latents and the indexer); `0`: full precision. It changes the compiled graphs: set it for `compile capture` and `serve` alike. With the roundings on, a tensor-parallel rank's expert and output-projection slices must be whole blocks of 32, which the released shapes are not at every degree ([MODELS.md](MODELS.md)) |
 | `TRNRT_ROUTER_LOG_SESSIONS` | unset | `1`, for debugging: the router's log names session ids: a line per new pin and per side request, and the id in its failover and return-home lines; unset, it logs no session id |
 | `NEURON_LIBTORCH_CACHE_ROOT` | `~/.cache/neuron_libtorch` | the compile cache's root ([DEPLOY.md](DEPLOY.md), step 4) |
