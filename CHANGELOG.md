@@ -5,6 +5,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ## [Unreleased]
 
+### Fixed
+
+- CI and the image install nothing unpinned (issue #35): the `pip install` lines in `ci.yml`, `release.yml`
+  and `docker/Dockerfile` read hash-locked files under `requirements/` with `--require-hashes`. The image's
+  base was already pinned by digest.
+
 ## [0.3.0] - 2026-11-30
 
 Three experimental model families next to GLM-5.3-Flash (Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash), the recipe

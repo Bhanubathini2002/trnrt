@@ -1,0 +1,13 @@
+# CI and release tools: the lint job's pre-commit, the test job's mypy, and the
+# build/twine pair the package job (ci.yml) and the build job (release.yml) use
+# to build and check the files uploaded to PyPI.
+#
+# Hash-locked: install with `pip install --require-hashes -r requirements/ci-tools.txt`.
+# Regenerate with: pip-compile --generate-hashes requirements/ci-tools.in
+# (Python 3.13, the version CI runs; see requirements/README.md).
+#
+# mypy stays == 2.4.1, the version the lint extra pins in pyproject.toml.
+build
+mypy==2.4.1
+pre-commit
+twine
