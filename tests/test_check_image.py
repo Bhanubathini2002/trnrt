@@ -45,8 +45,13 @@ def test_glm5_next_is_required(ci, monkeypatch):
 
 
 def test_the_image_pins_a_transformers_with_glm5_next():
+    """The pins of the image's pip install: on its line in the Dockerfile, or in the hash-locked file the Dockerfile
+    installs (`-r /opt/trnrt/requirements/....txt`, the checkout copied to /opt/trnrt)."""
     with open(os.path.join(ROOT, "docker", "Dockerfile")) as f:
         df = f.read()
+    for path in re.findall(r"-r /opt/trnrt/(\S+\.txt)", df):
+        with open(os.path.join(ROOT, path)) as f:
+            df += "\n" + f.read()
     pins = dict(re.findall(r"\b(transformers|tokenizers)==(\d+\.\d+\.\d+)\b", df))
     assert set(pins) == {"transformers", "tokenizers"}, pins
     # 5.17.0 has glm5_next; the base image's 5.15.0 does not
