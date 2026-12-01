@@ -25,6 +25,7 @@ on:
       - ".github/workflows/release.yml"
       - "docker/**"
       - "pyproject.toml"
+      - "requirements/image.txt"
       - "tools/release_plan.py"
   workflow_dispatch:
 
