@@ -23,7 +23,8 @@ so no base package is reinstalled.
 
 ## Regenerating
 
-With Python 3.13 (the version CI runs) and pip-tools installed:
+With Python 3.13 on Linux x86-64 (what CI runs: the CPU index has no `torch==2.15.0+cpu` wheel for macOS) and
+pip-tools installed:
 
 ```bash
 pip-compile --generate-hashes --allow-unsafe requirements/ci-tools.in
