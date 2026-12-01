@@ -81,7 +81,7 @@ jobs:
           python-version: "3.13"
       - run: pip install --require-hashes -r requirements/ci-tools.txt
       - name: Build, with timestamps fixed to the commit's so a rebuild of it gives the same files
-        run: SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python -m build
+        run: SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python -m build --no-isolation
       - run: twine check --strict dist/*
       - name: Checksums
         run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS

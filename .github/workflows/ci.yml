@@ -78,7 +78,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install --require-hashes -r requirements/ci-tools.txt
-      - run: python -m build
+      - run: python -m build --no-isolation
       - run: twine check --strict dist/*
 
   docker-lint:

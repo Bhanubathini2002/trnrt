@@ -7,9 +7,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ### Fixed
 
-- CI and the image install nothing unpinned (issue #35): the `pip install` lines in `ci.yml`, `release.yml`
-  and `docker/Dockerfile` read hash-locked files under `requirements/` with `--require-hashes`. The image's
-  base was already pinned by digest.
+- CI and the image install nothing unpinned (issue #35): every `pip install` in `ci.yml`, `release.yml`
+  and `docker/Dockerfile` that downloads packages reads a hash-locked file under `requirements/` with
+  `--require-hashes`, and the package builds run with `--no-isolation` so the setuptools backend comes from
+  the same locked file. The two installs of the local checkout (`pip install -e .` in `ci.yml`,
+  `pip install /opt/trnrt` in the Dockerfile) download nothing. The image's base was already pinned by digest.
 
 ## [0.3.0] - 2026-11-30
 

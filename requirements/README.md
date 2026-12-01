@@ -35,19 +35,29 @@ pip-compile --generate-hashes --allow-unsafe requirements/test.in
 
 `test.txt` needs one manual step after compiling: delete pip-compile's
 `-e file://...` line for trnrt itself (the package is installed separately,
-as above). `image.txt` is not compiled: its two wheels are hashed by hand,
-because pip-compile would pin the base image's transitive dependencies too
-and installing those would reinstall base packages. To re-hash it, download
-the wheels pip would install for CPython 3.13 on Linux x86_64 and hash them:
+as above) and the stale `# WARNING` block about it. `image.txt` is not
+compiled: its two wheels are hashed by hand, because pip-compile would pin
+the base image's transitive dependencies too and installing those would
+reinstall base packages. To re-hash it, download the wheels pip would install
+for CPython 3.13 on Linux x86_64, plus the sdists (the file hashes both, so a
+source fallback still verifies), and hash them:
 
 ```bash
 pip download --no-deps --dest /tmp/image-wheels \
-  --python-version 3.13 --only-binary=:all: \
+  --python-version 3.13 --platform manylinux_2_17_x86_64 --only-binary=:all: \
   transformers==5.17.0 tokenizers==0.23.3
-pip hash /tmp/image-wheels/*.whl
+curl -sO --output-dir /tmp/image-wheels \
+  https://files.pythonhosted.org/packages/0e/9e/750649904a065007a838981785b2bd8d9ff26154c6c341ac67d0b7f82c68/transformers-5.17.0.tar.gz
+curl -sO --output-dir /tmp/image-wheels \
+  https://files.pythonhosted.org/packages/e0/7c/2cabb2174e772636683008f2c5621949b645da7d303c596589e84516a184/tokenizers-0.23.3.tar.gz
+pip hash /tmp/image-wheels/*
 ```
 
-then put each `sha256:` value on its package's line in `image.txt`.
+The `--platform` pin matters: without it the download follows the host OS,
+so on macOS ARM64 it would fetch a macOS wheel and the wrong hash. The sdists
+are fetched with curl, not `pip download --no-binary`, because pip tries to
+build tokenizers from source to read its metadata, which needs a Rust
+toolchain. Then put each `sha256:` value on its package's line in `image.txt`.
 
 Dependabot's pip ecosystem (`.github/dependabot.yml`) watches this directory,
 so the locks get update PRs weekly like `pyproject.toml` does.
