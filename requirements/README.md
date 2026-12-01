@@ -26,12 +26,12 @@ so no base package is reinstalled.
 With Python 3.13 (the version CI runs) and pip-tools installed:
 
 ```bash
-pip-compile --generate-hashes requirements/ci-tools.in
+pip-compile --generate-hashes --allow-unsafe requirements/ci-tools.in
 pip-compile --generate-hashes --allow-unsafe requirements/test.in
 ```
 
-`test.in` pins setuptools explicitly (it is otherwise left out as an
-"unsafe" package), so `--allow-unsafe` is needed to lock it.
+`ci-tools.in` and `test.in` pin setuptools explicitly (it is otherwise left
+out as an "unsafe" package), so both need `--allow-unsafe` to lock it.
 
 `test.txt` needs one manual step after compiling: delete pip-compile's
 `-e file://...` line for trnrt itself (the package is installed separately,
@@ -46,9 +46,9 @@ source fallback still verifies), and hash them:
 pip download --no-deps --dest /tmp/image-wheels \
   --python-version 3.13 --platform manylinux_2_17_x86_64 --only-binary=:all: \
   transformers==5.17.0 tokenizers==0.23.3
-curl -sO --output-dir /tmp/image-wheels \
+curl -fsSO --output-dir /tmp/image-wheels \
   https://files.pythonhosted.org/packages/0e/9e/750649904a065007a838981785b2bd8d9ff26154c6c341ac67d0b7f82c68/transformers-5.17.0.tar.gz
-curl -sO --output-dir /tmp/image-wheels \
+curl -fsSO --output-dir /tmp/image-wheels \
   https://files.pythonhosted.org/packages/e0/7c/2cabb2174e772636683008f2c5621949b645da7d303c596589e84516a184/tokenizers-0.23.3.tar.gz
 pip hash /tmp/image-wheels/*
 ```
